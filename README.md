@@ -184,8 +184,11 @@ same-product information-availability ablation, not independent validation.
 ## Outputs
 
 Generated figures, tables, predictions, checkpoints, and metadata are written
-under `outputs/`. They remain local by default; [outputs/README.md](outputs/README.md)
-describes the layout.
+under `outputs/`. The complete verification manifest (`outputs/metadata/postprocessing.json`),
+`outputs/tables/event_uncertainty_summary.csv`, `outputs/tables/seasonality_common_date_comparison.csv`,
+and `outputs/README.md` are committed directly to `main`, while large binary
+predictions, checkpoints, and remaining local outputs stay excluded by `.gitignore`;
+[outputs/README.md](outputs/README.md) describes the full layout.
 
 ## Repository layout
 

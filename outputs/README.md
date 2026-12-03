@@ -35,5 +35,10 @@ evidence of gauge-validated flood occurrence or operational warning skill. The
 configured ERA5-Land predictors are regional box averages rather than
 full-upstream, catchment-weighted aggregates.
 
-Generated outputs stay local by default. A final, immutable result set can be
-archived separately and linked to the exact Git commit that produced it.
+`metadata/postprocessing.json`, `tables/event_uncertainty_summary.csv`, and
+`tables/seasonality_common_date_comparison.csv` (alongside this `outputs/README.md`
+guide) are committed to the public `main` branch. Remaining generated figures,
+large Parquet predictions, fitted model checkpoints, and intermediate CSV/ablation
+folders stay ignored in `.gitignore` due to repository size limits and are
+deterministically reproducible from public raw sources using the documented
+pipeline commands and published SHA-256 verification digests.

@@ -50,9 +50,16 @@ data/processed/*
 !data/external/map_sources/README.md
 !data/processed/README.md
 
-# All generated results stay local; retain only the output description
+# All generated results stay local; retain only the output description and compact SHA-256 / summary manifests
 outputs/*
 !outputs/README.md
+!outputs/metadata/
+outputs/metadata/*
+!outputs/metadata/postprocessing.json
+!outputs/tables/
+outputs/tables/*
+!outputs/tables/event_uncertainty_summary.csv
+!outputs/tables/seasonality_common_date_comparison.csv
 
 # Submission drafts and generated publication artwork stay local
 manuscript/
