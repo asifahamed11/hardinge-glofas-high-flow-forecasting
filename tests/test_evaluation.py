@@ -127,6 +127,8 @@ def test_year_block_bootstrap_returns_intervals() -> None:
     assert "pre_onset_event_detection_rate_ci_low" in intervals
     assert "event_false_alarm_ratio_ci_low" in intervals
     assert "false_alarm_days_ci_low" in intervals
+    assert intervals["bootstrap_iterations"] == 25.0
+    assert 1.0 <= intervals["bootstrap_mean_distinct_years"] <= 4.0
 
 
 def test_cost_loss_analysis_uses_probability_threshold() -> None:

@@ -8,6 +8,8 @@ import numpy as np
 import pandas as pd
 
 from .evaluation import (
+    _aggregate_sampled_event_metrics,
+    _year_event_bootstrap_counts,
     binary_metrics,
     block_bootstrap_intervals,
     calibration_slope_intercept,
@@ -82,13 +84,21 @@ def summarize_metrics(metrics: pd.DataFrame) -> pd.DataFrame:
         ("event_false_alarm_ratio", "event_false_alarm_ratio"),
         ("pre_onset_event_detection_rate", "pre_onset_event_detection_rate"),
         ("false_alarm_days", "false_alarm_days"),
+        ("false_alarm_predicted_days", "false_alarm_predicted_days"),
         ("false_alarm_mean_duration_days", "false_alarm_mean_duration_days"),
+        ("false_alarm_max_duration_days", "false_alarm_max_duration_days"),
+        ("false_positive", "false_positive"),
         ("pre_onset_median_warning_lead_days", "pre_onset_median_warning_lead_days"),
     )
     for col, alias in optional_pairs:
         if col in metrics.columns:
             aggregations[f"{alias}_mean"] = (col, "mean")
             aggregations[f"{alias}_std"] = (col, "std")
+    if "false_alarm_max_duration_days" in metrics.columns:
+        aggregations["false_alarm_max_duration_days_max"] = (
+            "false_alarm_max_duration_days",
+            "max",
+        )
     return (
         metrics.groupby(["model", "horizon_days"], observed=True)
         .agg(**aggregations)
@@ -337,7 +347,11 @@ def calibration_diagnostic_table(
 
     predictions = predictions.copy()
     predictions["target_date"] = pd.to_datetime(predictions["target_date"])
-    calibrated_models = set(map(str, config["figures"]["calibrated_models"]))
+    calibrated_models = (
+        set(map(str, config["experiment"].get("classical_models", [])))
+        | set(map(str, config["experiment"].get("deep_models", [])))
+        | set(map(str, config["figures"].get("calibrated_models", [])))
+    )
     rows = []
     grouping = ["model", "horizon_days", "seed"]
     for keys, group in predictions.groupby(grouping, observed=True):
@@ -441,3 +455,136 @@ def recompute_prediction_metrics(
         validate="one_to_one",
     )
     return updated
+
+
+def joint_event_bootstrap_intervals(
+    predictions: pd.DataFrame,
+    config: dict[str, Any],
+) -> pd.DataFrame:
+    """Compute common-year seed-mean event bootstrap intervals per model and horizon."""
+
+    preds = predictions.copy()
+    preds["target_date"] = pd.to_datetime(preds["target_date"])
+    preds["issue_date"] = pd.to_datetime(preds["issue_date"])
+    gap_days = int(config["evaluation"]["event_gap_days"])
+    iterations = int(config["evaluation"]["bootstrap_iterations"])
+    confidence_level = float(config["evaluation"]["confidence_level"])
+    alpha = 1.0 - confidence_level
+    base_seed = int(config["figures"].get("illustrative_seed", 42))
+
+    rows: list[dict[str, Any]] = []
+    for (model, horizon), mh_group in preds.groupby(["model", "horizon_days"], observed=True):
+        seed_groups: list[dict[str, Any]] = []
+        unique_years_ref: np.ndarray | None = None
+        for seed, s_group in mh_group.groupby("seed", observed=True):
+            s_group = s_group.sort_values("target_date")
+            labels = s_group["target_high_flow"].to_numpy(dtype=int)
+            probs = s_group["probability"].to_numpy(dtype=float)
+            threshold = constant_decision_threshold(s_group)
+            dates = pd.DatetimeIndex(s_group["target_date"])
+            issue_dates = pd.DatetimeIndex(s_group["issue_date"])
+            years = np.asarray(dates.year)
+            unique_years = np.unique(years)
+            if unique_years_ref is None:
+                unique_years_ref = unique_years
+            elif not np.array_equal(unique_years_ref, unique_years):
+                raise ValueError("All seeds for a model and horizon must share test years.")
+            binary = binary_metrics(labels, probs, threshold, int(config["evaluation"]["reliability_bins"]))
+            ev = event_metrics(labels, probs, threshold, dates, gap_days, issue_dates=issue_dates)
+            ev["false_positive"] = float(binary["false_positive"])
+            ev["precision"] = float(binary["precision"])
+            ev["recall"] = float(binary["recall"])
+            year_counts = _year_event_bootstrap_counts(
+                labels=labels,
+                predictions=probs >= threshold,
+                dates=dates,
+                years=years,
+                unique_years=unique_years,
+                event_gap_days=gap_days,
+                issue_dates=issue_dates,
+            )
+            year_fp = {
+                int(y): int(np.sum((probs[years == y] >= threshold) & (labels[years == y] == 0)))
+                for y in unique_years
+            }
+            seed_groups.append({
+                "seed": int(seed),
+                "metrics": ev,
+                "year_counts": year_counts,
+                "year_fp": year_fp,
+            })
+
+        if not seed_groups or unique_years_ref is None or len(unique_years_ref) < 2:
+            continue
+
+        rng = np.random.default_rng(base_seed + int(horizon) * 10_000)
+        distinct_counts: list[int] = []
+        event_bearing_draws = 0
+        far_defined_draws = 0
+        joint_samples: dict[str, list[float]] = {
+            "event_detection_rate": [],
+            "pre_onset_event_detection_rate": [],
+            "event_false_alarm_ratio": [],
+            "false_alarm_days": [],
+            "false_positive": [],
+        }
+        draw_cache: dict[tuple[int, ...], dict[str, float]] = {}
+        for _ in range(iterations):
+            sampled_years = rng.choice(unique_years_ref, size=len(unique_years_ref), replace=True)
+            distinct_counts.append(len(set(map(int, sampled_years))))
+            cache_key = tuple(sorted(map(int, sampled_years)))
+            if cache_key not in draw_cache:
+                per_seed_vals: dict[str, list[float]] = {k: [] for k in joint_samples}
+                any_predicted = False
+                for sg in seed_groups:
+                    agg = _aggregate_sampled_event_metrics(sampled_years, sg["year_counts"], has_issue_dates=True)
+                    agg["false_positive"] = float(sum(sg["year_fp"][int(y)] for y in sampled_years))
+                    if sum(sg["year_counts"][int(y)]["predicted_events"] for y in sampled_years) > 0:
+                        any_predicted = True
+                    for k in joint_samples:
+                        per_seed_vals[k].append(float(agg[k]))
+                averaged = {
+                    k: (float(np.nanmean(vals)) if any(np.isfinite(vals)) else float("nan"))
+                    for k, vals in per_seed_vals.items()
+                }
+                averaged["_any_predicted"] = float(any_predicted)
+                draw_cache[cache_key] = averaged
+            cached = draw_cache[cache_key]
+            if np.isfinite(cached["event_detection_rate"]):
+                event_bearing_draws += 1
+            if cached["_any_predicted"] > 0:
+                far_defined_draws += 1
+            for k in joint_samples:
+                if np.isfinite(cached[k]):
+                    joint_samples[k].append(cached[k])
+
+        point_df = pd.DataFrame([sg["metrics"] for sg in seed_groups])
+        row: dict[str, Any] = {
+            "model": str(model),
+            "horizon_days": int(horizon),
+            "runs": int(len(seed_groups)),
+            "precision_mean": float(point_df["precision"].mean()),
+            "recall_mean": float(point_df["recall"].mean()),
+            "event_detection_rate_mean": float(point_df["event_detection_rate"].mean()),
+            "pre_onset_event_detection_rate_mean": float(point_df["pre_onset_event_detection_rate"].mean()),
+            "event_false_alarm_ratio_mean": float(point_df["event_false_alarm_ratio"].mean()),
+            "false_alarm_days_mean": float(point_df["false_alarm_days"].mean()),
+            "false_positive_mean": float(point_df["false_positive"].mean()),
+            "false_alarm_mean_duration_days_mean": float(point_df["false_alarm_mean_duration_days"].mean()),
+            "false_alarm_max_duration_days_mean": float(point_df["false_alarm_max_duration_days"].mean()),
+            "false_alarm_max_duration_days_max": float(point_df["false_alarm_max_duration_days"].max()),
+            "pre_onset_median_warning_lead_days_mean": float(point_df["pre_onset_median_warning_lead_days"].mean()),
+            "joint_bootstrap_iterations": int(iterations),
+            "joint_bootstrap_event_bearing_draws": int(event_bearing_draws),
+            "joint_bootstrap_far_defined_draws": int(far_defined_draws),
+            "joint_bootstrap_mean_distinct_years": float(np.mean(distinct_counts)),
+        }
+        for k, vals in joint_samples.items():
+            if vals:
+                row[f"joint_{k}_ci_low"] = float(np.quantile(vals, alpha / 2.0))
+                row[f"joint_{k}_ci_high"] = float(np.quantile(vals, 1.0 - alpha / 2.0))
+            else:
+                row[f"joint_{k}_ci_low"] = float("nan")
+                row[f"joint_{k}_ci_high"] = float("nan")
+        rows.append(row)
+    return pd.DataFrame(rows)

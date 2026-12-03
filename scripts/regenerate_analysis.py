@@ -44,6 +44,7 @@ from hardinge_high_flow.reporting import (
     canonicalize_metric_names,
     diagnostic_tables,
     event_definition_sensitivity,
+    joint_event_bootstrap_intervals,
     leave_one_year_out_sensitivity,
     recompute_prediction_metrics,
     summarize_metrics,
@@ -158,11 +159,13 @@ def _regenerate_namespace(
         event_definition_sensitivity(predictions, config),
         leave_one_year_out_sensitivity(predictions, config),
         calibration_diagnostic_table(predictions, config),
+        joint_event_bootstrap_intervals(predictions, config),
     )
     sensitivity_paths = (
         table_directory / "event_definition_sensitivity.csv",
         table_directory / "leave_one_year_out_sensitivity.csv",
         table_directory / "calibration_diagnostics.csv",
+        table_directory / "event_uncertainty_summary.csv",
     )
     for frame, path in zip(
         sensitivity_tables,
@@ -366,6 +369,50 @@ def _regenerate_importance(
     return importance_frames, [*table_paths, *figure_paths]
 
 
+def _regenerate_common_date_seasonality(config: dict[str, Any]) -> list[Path]:
+    from sklearn.metrics import average_precision_score, f1_score
+
+    pred_root = PROJECT_ROOT / config["paths"]["predictions"]
+    main_path = pred_root / "test_predictions.parquet"
+    seas_path = pred_root / "ablations" / "seasonality_only" / "test_predictions.parquet"
+    if not (main_path.is_file() and seas_path.is_file()):
+        return []
+    main_preds = pd.read_parquet(main_path, columns=["horizon_days", "target_date"])
+    main_preds["target_date"] = pd.to_datetime(main_preds["target_date"])
+    common_keys = main_preds.drop_duplicates()
+    seas = pd.read_parquet(seas_path)
+    seas["target_date"] = pd.to_datetime(seas["target_date"])
+    seas_common = seas.merge(common_keys, on=["horizon_days", "target_date"], how="inner")
+    rows: list[dict[str, Any]] = []
+    for (model, horizon, seed), full_g in seas.groupby(["model", "horizon_days", "seed"], observed=True):
+        c_g = seas_common[
+            (seas_common["model"] == model)
+            & (seas_common["horizon_days"] == horizon)
+            & (seas_common["seed"] == seed)
+        ]
+        thr = float(full_g["threshold"].iloc[0])
+        ap_full = float(average_precision_score(full_g["target_high_flow"], full_g["probability"]))
+        ap_common = float(average_precision_score(c_g["target_high_flow"], c_g["probability"]))
+        f1_full = float(f1_score(full_g["target_high_flow"], full_g["probability"] >= thr, zero_division=0))
+        f1_common = float(f1_score(c_g["target_high_flow"], c_g["probability"] >= thr, zero_division=0))
+        rows.append({
+            "model": str(model),
+            "horizon_days": int(horizon),
+            "seed": int(seed),
+            "full_rows": int(len(full_g)),
+            "common_rows": int(len(c_g)),
+            "ap_full": ap_full,
+            "ap_common_dates": ap_common,
+            "ap_abs_diff": abs(ap_full - ap_common),
+            "f1_full": f1_full,
+            "f1_common_dates": f1_common,
+            "f1_abs_diff": abs(f1_full - f1_common),
+        })
+    out_path = PROJECT_ROOT / config["paths"]["tables"] / "seasonality_common_date_comparison.csv"
+    _write_table(pd.DataFrame(rows), out_path)
+    return [out_path]
+
+
 def _write_postprocessing_metadata(
     config: dict[str, Any],
     generated: list[Path],
@@ -373,12 +420,38 @@ def _write_postprocessing_metadata(
 ) -> Path:
     metadata_path = PROJECT_ROOT / "outputs" / "metadata" / "postprocessing.json"
     unique_paths = sorted({path.resolve() for path in generated if path.is_file()})
+    experiment_lineage = []
+    for exp_meta in sorted((PROJECT_ROOT / "outputs" / "metadata").rglob("experiment.json")):
+        parsed = json.loads(exp_meta.read_text(encoding="utf-8"))
+        experiment_lineage.append({
+            "metadata_path": exp_meta.relative_to(PROJECT_ROOT).as_posix(),
+            "git_commit": parsed.get("git_commit"),
+            "created_utc": parsed.get("created_utc"),
+        })
+    config_digests = [
+        {"path": cfg.relative_to(PROJECT_ROOT).as_posix(), "sha256": _file_sha256(cfg)}
+        for cfg in sorted((PROJECT_ROOT / "configs").glob("*.yaml"))
+        if cfg.is_file()
+    ]
+    derived_data_digests = [
+        {"path": p.relative_to(PROJECT_ROOT).as_posix(), "sha256": _file_sha256(p)}
+        for p in (
+            PROJECT_ROOT / config["paths"]["master_dataset_parquet"],
+            PROJECT_ROOT / config["paths"]["labeled_dataset_parquet"],
+            PROJECT_ROOT / config["paths"]["label_metadata"],
+        )
+        if p.is_file()
+    ]
     payload = {
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "purpose": (
             "Correct Average Precision naming, rebuild threshold-sensitive "
-            "diagnostics, add grouped permutation importance, and regenerate figures."
+            "diagnostics, joint seed-mean bootstrap CIs, calibration across all "
+            "7 learned models, common-date seasonality check, and reproducibility manifests."
         ),
+        "experiment_commit_lineage": experiment_lineage,
+        "configs_sha256": config_digests,
+        "derived_data_sha256": derived_data_digests,
         "source_predictions": [
             {
                 "path": path.relative_to(PROJECT_ROOT).as_posix(),
@@ -459,6 +532,7 @@ def main() -> None:
         )
         LOGGER.info("Corrected namespace: %s", path.parent.relative_to(prediction_root))
     generated.extend(_regenerate_rolling_summary(config))
+    generated.extend(_regenerate_common_date_seasonality(config))
 
     repeats = None
     if not args.skip_importance:

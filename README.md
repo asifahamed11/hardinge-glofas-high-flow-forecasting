@@ -101,6 +101,20 @@ python scripts/train_evaluate.py --imbalance-strategy focal --output-namespace a
 python scripts/train_evaluate.py --imbalance-strategy sampler --output-namespace ablations/imbalance_sampler
 ```
 
+Predictor-lineage, seasonality-only, and hyperparameter-regime sensitivity runs
+use self-contained configs under `configs/`:
+
+```bash
+python scripts/train_evaluate.py --config configs/ablation_seasonality_only.yaml
+python scripts/train_evaluate.py --config configs/ablation_no_era5_runoff.yaml
+python scripts/train_evaluate.py --config configs/ablation_no_era5_soil.yaml
+python scripts/train_evaluate.py --config configs/ablation_meteorological_only.yaml
+python scripts/train_evaluate.py --config configs/ablation_era5_only.yaml
+python scripts/train_evaluate.py --config configs/ablation_nasa_only.yaml
+python scripts/train_evaluate.py --config configs/ablation_hp_regularized.yaml
+python scripts/train_evaluate.py --config configs/ablation_hp_highcap.yaml
+```
+
 Check whether the code, data products, and analyses needed for a reproducible
 release are present:
 

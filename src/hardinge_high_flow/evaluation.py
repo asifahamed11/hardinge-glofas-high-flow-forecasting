@@ -659,12 +659,14 @@ def block_bootstrap_intervals(
     collected: dict[str, list[float]] = {}
     metric_cache: dict[tuple[int, ...], dict[str, float]] = {}
     event_bearing_iterations = 0
+    distinct_year_counts: list[int] = []
     for _ in range(iterations):
         sampled_years = rng.choice(
             unique_years,
             size=len(unique_years),
             replace=True,
         )
+        distinct_year_counts.append(len(set(map(int, sampled_years))))
         cache_key = tuple(sorted(map(int, sampled_years)))
         if cache_key not in metric_cache:
             sample_indices = np.concatenate(
@@ -701,7 +703,9 @@ def block_bootstrap_intervals(
 
     alpha = 1 - confidence_level
     intervals: dict[str, float] = {
+        "bootstrap_iterations": float(iterations),
         "bootstrap_event_bearing_iterations": float(event_bearing_iterations),
+        "bootstrap_mean_distinct_years": float(np.mean(distinct_year_counts)),
     }
     for name, values in collected.items():
         if not values:
