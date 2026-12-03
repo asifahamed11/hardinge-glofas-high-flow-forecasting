@@ -367,6 +367,7 @@ def _evaluate_run(
             threshold,
             test_sequences.target_dates,
             int(config["evaluation"]["event_gap_days"]),
+            issue_dates=test_sequences.issue_dates,
         )
     )
     metrics.update(
@@ -379,6 +380,8 @@ def _evaluate_run(
             float(config["evaluation"]["confidence_level"]),
             seed + horizon * 10_000,
             int(config["evaluation"]["reliability_bins"]),
+            issue_dates=test_sequences.issue_dates,
+            event_gap_days=int(config["evaluation"]["event_gap_days"]),
         )
     )
     metrics.update(
@@ -681,7 +684,7 @@ def run_experiment(
                     horizon,
                     seed,
                 )
-                model = make_classical_model(str(model_name), seed)
+                model = make_classical_model(str(model_name), seed, config)
                 if model_name == "hist_gradient_boosting":
                     sample_weight = compute_sample_weight(
                         class_weight="balanced",

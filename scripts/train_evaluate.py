@@ -69,6 +69,11 @@ def parse_args() -> argparse.Namespace:
         "--output-namespace",
         help="Write this run beneath a named output subdirectory.",
     )
+    parser.add_argument(
+        "--no-figures",
+        action="store_true",
+        help="Skip publication-figure rendering after evaluation.",
+    )
     return parser.parse_args()
 
 
@@ -107,6 +112,7 @@ def main() -> None:
     outputs = run_experiment(
         config,
         output_namespace=args.output_namespace,
+        create_figures=not args.no_figures,
     )
     for name, path in outputs.items():
         logging.info("%s: %s", name, path)

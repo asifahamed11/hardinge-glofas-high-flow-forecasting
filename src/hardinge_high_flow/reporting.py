@@ -9,6 +9,7 @@ import pandas as pd
 
 from .evaluation import (
     binary_metrics,
+    block_bootstrap_intervals,
     calibration_slope_intercept,
     cost_loss_analysis,
     event_catalog,
@@ -64,20 +65,33 @@ def summarize_metrics(metrics: pd.DataFrame) -> pd.DataFrame:
     """Create the seed-level summary used by the manuscript tables."""
 
     metrics = canonicalize_metric_names(metrics)
+    aggregations: dict[str, tuple[str, str]] = {
+        "runs": ("seed", "count"),
+        "average_precision_mean": ("average_precision", "mean"),
+        "average_precision_std": ("average_precision", "std"),
+        "f1_mean": ("f1", "mean"),
+        "f1_std": ("f1", "std"),
+        "recall_mean": ("recall", "mean"),
+        "precision_mean": ("precision", "mean"),
+        "brier_mean": ("brier_score", "mean"),
+        "event_detection_rate_mean": ("event_detection_rate", "mean"),
+        "event_detection_rate_std": ("event_detection_rate", "std"),
+        "false_alarm_ratio_mean": ("false_alarm_ratio", "mean"),
+    }
+    optional_pairs = (
+        ("event_false_alarm_ratio", "event_false_alarm_ratio"),
+        ("pre_onset_event_detection_rate", "pre_onset_event_detection_rate"),
+        ("false_alarm_days", "false_alarm_days"),
+        ("false_alarm_mean_duration_days", "false_alarm_mean_duration_days"),
+        ("pre_onset_median_warning_lead_days", "pre_onset_median_warning_lead_days"),
+    )
+    for col, alias in optional_pairs:
+        if col in metrics.columns:
+            aggregations[f"{alias}_mean"] = (col, "mean")
+            aggregations[f"{alias}_std"] = (col, "std")
     return (
         metrics.groupby(["model", "horizon_days"], observed=True)
-        .agg(
-            runs=("seed", "count"),
-            average_precision_mean=("average_precision", "mean"),
-            average_precision_std=("average_precision", "std"),
-            f1_mean=("f1", "mean"),
-            f1_std=("f1", "std"),
-            recall_mean=("recall", "mean"),
-            precision_mean=("precision", "mean"),
-            brier_mean=("brier_score", "mean"),
-            event_detection_rate_mean=("event_detection_rate", "mean"),
-            false_alarm_ratio_mean=("false_alarm_ratio", "mean"),
-        )
+        .agg(**aggregations)
         .reset_index()
     )
 
@@ -227,6 +241,7 @@ def event_definition_sensitivity(
 
     predictions = predictions.copy()
     predictions["target_date"] = pd.to_datetime(predictions["target_date"])
+    predictions["issue_date"] = pd.to_datetime(predictions["issue_date"])
     gap_days = list(
         map(
             int,
@@ -249,6 +264,7 @@ def event_definition_sensitivity(
                 threshold,
                 pd.DatetimeIndex(group["target_date"]),
                 allowed_gap,
+                issue_dates=pd.DatetimeIndex(group["issue_date"]),
             )
             rows.append(
                 {
@@ -272,6 +288,7 @@ def leave_one_year_out_sensitivity(
 
     predictions = predictions.copy()
     predictions["target_date"] = pd.to_datetime(predictions["target_date"])
+    predictions["issue_date"] = pd.to_datetime(predictions["issue_date"])
     rows = []
     grouping = ["model", "horizon_days", "seed"]
     for keys, group in predictions.groupby(grouping, observed=True):
@@ -293,6 +310,7 @@ def leave_one_year_out_sensitivity(
                     threshold,
                     pd.DatetimeIndex(retained["target_date"]),
                     int(config["evaluation"]["event_gap_days"]),
+                    issue_dates=pd.DatetimeIndex(retained["issue_date"]),
                 )
             )
             rows.append(
@@ -344,3 +362,82 @@ def calibration_diagnostic_table(
             }
         )
     return pd.DataFrame(rows)
+
+
+def recompute_prediction_metrics(
+    metrics: pd.DataFrame,
+    predictions: pd.DataFrame,
+    config: dict[str, Any],
+) -> pd.DataFrame:
+    """Recompute event metrics and year-block bootstrap intervals from predictions."""
+
+    updated = canonicalize_metric_names(metrics).copy()
+    preds = predictions.copy()
+    preds["target_date"] = pd.to_datetime(preds["target_date"])
+    preds["issue_date"] = pd.to_datetime(preds["issue_date"])
+
+    rows = []
+    grouping = ["model", "horizon_days", "seed"]
+    gap_days = int(config["evaluation"]["event_gap_days"])
+    iterations = int(config["evaluation"]["bootstrap_iterations"])
+    confidence_level = float(config["evaluation"]["confidence_level"])
+    reliability_bins = int(config["evaluation"]["reliability_bins"])
+    for (model, horizon, seed), group in preds.groupby(grouping, observed=True):
+        group = group.sort_values("target_date")
+        labels = group["target_high_flow"].to_numpy()
+        probabilities = group["probability"].to_numpy()
+        threshold = constant_decision_threshold(group)
+        target_dates = pd.DatetimeIndex(group["target_date"])
+        issue_dates = pd.DatetimeIndex(group["issue_date"])
+
+        recomputed: dict[str, Any] = {
+            "model": str(model),
+            "horizon_days": int(horizon),
+            "seed": int(seed),
+        }
+        recomputed.update(
+            event_metrics(
+                labels=labels,
+                probabilities=probabilities,
+                threshold=threshold,
+                dates=target_dates,
+                allowed_gap_days=gap_days,
+                issue_dates=issue_dates,
+            )
+        )
+        recomputed.update(
+            block_bootstrap_intervals(
+                labels=labels,
+                probabilities=probabilities,
+                threshold=threshold,
+                dates=target_dates,
+                iterations=iterations,
+                confidence_level=confidence_level,
+                seed=int(seed) + int(horizon) * 10_000,
+                reliability_bins=reliability_bins,
+                issue_dates=issue_dates,
+                event_gap_days=gap_days,
+            )
+        )
+        rows.append(recomputed)
+
+    if not rows:
+        return updated
+    recomputed_frame = pd.DataFrame(rows)
+    recomputed_frame["model"] = recomputed_frame["model"].astype(str)
+    recomputed_frame["horizon_days"] = recomputed_frame["horizon_days"].astype(int)
+    recomputed_frame["seed"] = recomputed_frame["seed"].astype(int)
+
+    updated["model"] = updated["model"].astype(str)
+    updated["horizon_days"] = updated["horizon_days"].astype(int)
+    updated["seed"] = updated["seed"].astype(int)
+    new_columns = [c for c in recomputed_frame.columns if c not in grouping]
+    updated = updated.drop(
+        columns=[c for c in new_columns if c in updated.columns]
+    ).merge(
+        recomputed_frame,
+        on=grouping,
+        how="left",
+        validate="one_to_one",
+    )
+    return updated

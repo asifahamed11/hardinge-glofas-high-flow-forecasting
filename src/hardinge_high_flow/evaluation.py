@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from statistics import NormalDist
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -317,47 +318,137 @@ def _event_spans(
     return spans
 
 
+def _event_diagnostics_core(
+    labels: np.ndarray,
+    predictions: np.ndarray,
+    dates: pd.DatetimeIndex,
+    allowed_gap_days: int = 1,
+    issue_dates: pd.DatetimeIndex | None = None,
+) -> dict[str, Any]:
+    """Compute event-level detection, pre-onset warning, and false-alarm span counts."""
+
+    labels = np.asarray(labels, dtype=int)
+    predictions = np.asarray(predictions, dtype=bool)
+    dates = pd.DatetimeIndex(dates)
+    if issue_dates is not None:
+        issue_dates = pd.DatetimeIndex(issue_dates)
+        if len(issue_dates) != len(dates):
+            raise ValueError("Issue dates must match target dates length.")
+
+    actual_events = _event_spans(labels, dates, allowed_gap_days)
+    predicted_events = _event_spans(predictions, dates, allowed_gap_days)
+    detected = 0
+    pre_onset_detected = 0
+    onset_errors: list[int] = []
+    overall_leads: list[int] = []
+    pre_onset_leads: list[int] = []
+    for actual_start, actual_end in actual_events:
+        matching_positions = np.flatnonzero(
+            predictions & (dates >= actual_start) & (dates <= actual_end)
+        )
+        if len(matching_positions):
+            detected += 1
+            first_pos = int(matching_positions[0])
+            onset_errors.append(int((dates[first_pos] - actual_start).days))
+            if issue_dates is not None:
+                lead_days = int((actual_start - issue_dates[first_pos]).days)
+                overall_leads.append(lead_days)
+                if issue_dates[first_pos] < actual_start:
+                    pre_onset_detected += 1
+                    pre_onset_leads.append(lead_days)
+
+    false_alarm_events = 0
+    fa_durations: list[int] = []
+    fa_predicted_days = 0
+    positive_mask = np.asarray(labels, dtype=bool)
+    for predicted_start, predicted_end in predicted_events:
+        span_mask = (dates >= predicted_start) & (dates <= predicted_end)
+        if not positive_mask[span_mask].any():
+            false_alarm_events += 1
+            fa_durations.append(int((predicted_end - predicted_start).days + 1))
+            fa_predicted_days += int(predictions[span_mask].sum())
+
+    return {
+        "actual_events": len(actual_events),
+        "detected_events": detected,
+        "pre_onset_detected_events": pre_onset_detected,
+        "predicted_events": len(predicted_events),
+        "false_alarm_events": false_alarm_events,
+        "false_alarm_days": sum(fa_durations),
+        "false_alarm_predicted_days": fa_predicted_days,
+        "onset_errors": onset_errors,
+        "overall_leads": overall_leads,
+        "pre_onset_leads": pre_onset_leads,
+        "fa_durations": fa_durations,
+    }
+
+
 def event_metrics(
     labels: np.ndarray,
     probabilities: np.ndarray,
     threshold: float,
     dates: pd.DatetimeIndex,
     allowed_gap_days: int = 1,
+    issue_dates: pd.DatetimeIndex | None = None,
 ) -> dict[str, float]:
     predictions = np.asarray(probabilities) >= threshold
-    actual_events = _event_spans(labels, dates, allowed_gap_days)
-    predicted_events = _event_spans(predictions, dates, allowed_gap_days)
-    detected = 0
-    onset_errors = []
-    for actual_start, actual_end in actual_events:
-        matching_dates = dates[
-            predictions & (dates >= actual_start) & (dates <= actual_end)
-        ]
-        if not matching_dates.empty:
-            detected += 1
-            onset_errors.append((matching_dates[0] - actual_start).days)
-
-    false_alarm_events = 0
-    positive_mask = np.asarray(labels, dtype=bool)
-    for predicted_start, predicted_end in predicted_events:
-        overlap = positive_mask[(dates >= predicted_start) & (dates <= predicted_end)]
-        if not overlap.any():
-            false_alarm_events += 1
-
+    core = _event_diagnostics_core(
+        labels=labels,
+        predictions=predictions,
+        dates=dates,
+        allowed_gap_days=allowed_gap_days,
+        issue_dates=issue_dates,
+    )
+    actual = core["actual_events"]
+    detected = core["detected_events"]
+    pre_onset = core["pre_onset_detected_events"]
+    predicted = core["predicted_events"]
+    false_alarms = core["false_alarm_events"]
+    fa_durations = core["fa_durations"]
+    has_issue = issue_dates is not None
     return {
-        "actual_events": float(len(actual_events)),
+        "actual_events": float(actual),
         "detected_events": float(detected),
-        "missed_events": float(len(actual_events) - detected),
+        "missed_events": float(actual - detected),
         "event_detection_rate": (
-            detected / len(actual_events) if actual_events else float("nan")
+            detected / actual if actual else float("nan")
         ),
-        "predicted_events": float(len(predicted_events)),
-        "false_alarm_events": float(false_alarm_events),
+        "pre_onset_detected_events": float(pre_onset) if has_issue else float("nan"),
+        "pre_onset_missed_events": (
+            float(actual - pre_onset) if has_issue else float("nan")
+        ),
+        "pre_onset_event_detection_rate": (
+            (pre_onset / actual if actual else float("nan"))
+            if has_issue
+            else float("nan")
+        ),
+        "predicted_events": float(predicted),
+        "false_alarm_events": float(false_alarms),
         "event_false_alarm_ratio": (
-            false_alarm_events / len(predicted_events) if predicted_events else 0.0
+            false_alarms / predicted if predicted else 0.0
+        ),
+        "false_alarm_days": float(core["false_alarm_days"]),
+        "false_alarm_predicted_days": float(core["false_alarm_predicted_days"]),
+        "false_alarm_mean_duration_days": (
+            float(np.mean(fa_durations)) if fa_durations else float("nan")
+        ),
+        "false_alarm_max_duration_days": (
+            float(np.max(fa_durations)) if fa_durations else 0.0
         ),
         "median_onset_delay_days": (
-            float(np.median(onset_errors)) if onset_errors else float("nan")
+            float(np.median(core["onset_errors"]))
+            if core["onset_errors"]
+            else float("nan")
+        ),
+        "median_warning_lead_days": (
+            float(np.median(core["overall_leads"]))
+            if (has_issue and core["overall_leads"])
+            else float("nan")
+        ),
+        "pre_onset_median_warning_lead_days": (
+            float(np.median(core["pre_onset_leads"]))
+            if (has_issue and core["pre_onset_leads"])
+            else float("nan")
         ),
     }
 
@@ -403,6 +494,7 @@ def event_catalog(
         first_issue_date = (
             issue_dates[first_position] if first_position is not None else pd.NaT
         )
+        warned_before_onset = bool(detected and (first_issue_date < event_start))
         rows.append(
             {
                 "event_number": event_number,
@@ -414,6 +506,7 @@ def event_catalog(
                 "peak_probability": float(probabilities[peak_position]),
                 "peak_detected": bool(predictions[peak_position]),
                 "detected": detected,
+                "warned_before_onset": warned_before_onset,
                 "first_warning_target_date": first_target_date,
                 "first_warning_issue_date": first_issue_date,
                 "onset_delay_target_days": (
@@ -421,6 +514,11 @@ def event_catalog(
                 ),
                 "warning_lead_to_onset_days": (
                     int((event_start - first_issue_date).days) if detected else np.nan
+                ),
+                "pre_onset_warning_lead_days": (
+                    int((event_start - first_issue_date).days)
+                    if warned_before_onset
+                    else np.nan
                 ),
                 "warning_days_within_event": int(len(warning_positions)),
             }
@@ -465,6 +563,67 @@ def cost_loss_analysis(
     return pd.DataFrame(rows)
 
 
+def _year_event_bootstrap_counts(
+    labels: np.ndarray,
+    predictions: np.ndarray,
+    dates: pd.DatetimeIndex,
+    years: np.ndarray,
+    unique_years: np.ndarray,
+    event_gap_days: int,
+    issue_dates: pd.DatetimeIndex | None,
+) -> dict[int, dict[str, int]]:
+    per_year: dict[int, dict[str, int]] = {}
+    for year in unique_years:
+        year_mask = years == year
+        core = _event_diagnostics_core(
+            labels=labels[year_mask],
+            predictions=predictions[year_mask],
+            dates=dates[year_mask],
+            allowed_gap_days=event_gap_days,
+            issue_dates=issue_dates[year_mask] if issue_dates is not None else None,
+        )
+        per_year[int(year)] = {
+            "actual_events": core["actual_events"],
+            "detected_events": core["detected_events"],
+            "pre_onset_detected_events": core["pre_onset_detected_events"],
+            "predicted_events": core["predicted_events"],
+            "false_alarm_events": core["false_alarm_events"],
+            "false_alarm_days": core["false_alarm_days"],
+        }
+    return per_year
+
+
+def _aggregate_sampled_event_metrics(
+    sampled_years: np.ndarray,
+    year_counts: dict[int, dict[str, int]],
+    has_issue_dates: bool,
+) -> dict[str, float]:
+    actual = sum(year_counts[int(y)]["actual_events"] for y in sampled_years)
+    detected = sum(year_counts[int(y)]["detected_events"] for y in sampled_years)
+    pre_onset = sum(
+        year_counts[int(y)]["pre_onset_detected_events"] for y in sampled_years
+    )
+    predicted = sum(year_counts[int(y)]["predicted_events"] for y in sampled_years)
+    false_alarms = sum(
+        year_counts[int(y)]["false_alarm_events"] for y in sampled_years
+    )
+    fa_days = sum(year_counts[int(y)]["false_alarm_days"] for y in sampled_years)
+    result = {
+        "event_detection_rate": (
+            detected / actual if actual > 0 else float("nan")
+        ),
+        "event_false_alarm_ratio": (
+            false_alarms / predicted if predicted > 0 else 0.0
+        ),
+        "false_alarm_days": float(fa_days),
+    }
+    if has_issue_dates:
+        result["pre_onset_event_detection_rate"] = (
+            pre_onset / actual if actual > 0 else float("nan")
+        )
+    return result
+
+
 def block_bootstrap_intervals(
     labels: np.ndarray,
     probabilities: np.ndarray,
@@ -474,14 +633,32 @@ def block_bootstrap_intervals(
     confidence_level: float,
     seed: int,
     reliability_bins: int,
+    issue_dates: pd.DatetimeIndex | None = None,
+    event_gap_days: int = 0,
 ) -> dict[str, float]:
-    years = np.asarray(dates.year)
+    labels_arr = np.asarray(labels, dtype=int)
+    probabilities_arr = np.asarray(probabilities, dtype=float)
+    predictions_arr = probabilities_arr >= threshold
+    dates_idx = pd.DatetimeIndex(dates)
+    years = np.asarray(dates_idx.year)
     unique_years = np.unique(years)
     if len(unique_years) < 2:
         raise ValueError("At least two years are required for block bootstrap.")
+    year_counts = _year_event_bootstrap_counts(
+        labels=labels_arr,
+        predictions=predictions_arr,
+        dates=dates_idx,
+        years=years,
+        unique_years=unique_years,
+        event_gap_days=event_gap_days,
+        issue_dates=pd.DatetimeIndex(issue_dates)
+        if issue_dates is not None
+        else None,
+    )
     rng = np.random.default_rng(seed)
     collected: dict[str, list[float]] = {}
     metric_cache: dict[tuple[int, ...], dict[str, float]] = {}
+    event_bearing_iterations = 0
     for _ in range(iterations):
         sampled_years = rng.choice(
             unique_years,
@@ -493,13 +670,23 @@ def block_bootstrap_intervals(
             sample_indices = np.concatenate(
                 [np.flatnonzero(years == year) for year in sampled_years]
             )
-            metric_cache[cache_key] = binary_metrics(
-                labels[sample_indices],
-                probabilities[sample_indices],
+            cached_metrics = binary_metrics(
+                labels_arr[sample_indices],
+                probabilities_arr[sample_indices],
                 threshold,
                 reliability_bins,
             )
+            cached_metrics.update(
+                _aggregate_sampled_event_metrics(
+                    sampled_years=sampled_years,
+                    year_counts=year_counts,
+                    has_issue_dates=issue_dates is not None,
+                )
+            )
+            metric_cache[cache_key] = cached_metrics
         sample_metrics = metric_cache[cache_key]
+        if np.isfinite(sample_metrics["event_detection_rate"]):
+            event_bearing_iterations += 1
         for name, value in sample_metrics.items():
             if name in {
                 "true_negative",
@@ -513,7 +700,9 @@ def block_bootstrap_intervals(
                 collected.setdefault(name, []).append(value)
 
     alpha = 1 - confidence_level
-    intervals = {}
+    intervals: dict[str, float] = {
+        "bootstrap_event_bearing_iterations": float(event_bearing_iterations),
+    }
     for name, values in collected.items():
         if not values:
             continue

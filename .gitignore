@@ -62,3 +62,4 @@ Diagram/
 # Local manuscript-authoring helpers embed draft article text
 scripts/create_*_docx.py
 scripts/merge_manuscript_docx.py
+scripts/patch_revised_manuscript.py

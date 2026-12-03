@@ -11,6 +11,7 @@ from hardinge_high_flow.reporting import (
     diagnostic_tables,
     event_definition_sensitivity,
     leave_one_year_out_sensitivity,
+    recompute_prediction_metrics,
 )
 
 
@@ -87,3 +88,16 @@ def test_sensitivity_tables_preserve_declared_event_definitions(project_root) ->
     assert set(omitted["omitted_year"]) == {2019, 2020, 2021, 2022, 2023}
     calibration = calibration_diagnostic_table(predictions, config)
     assert calibration["calibration_interval_clusters"].item() == 5
+    base_metrics = pd.DataFrame(
+        {
+            "model": ["random_forest"],
+            "horizon_days": [1],
+            "seed": [42],
+            "average_precision": [0.9],
+            "f1": [0.9],
+        }
+    )
+    recomputed = recompute_prediction_metrics(base_metrics, predictions, config)
+    assert recomputed["pre_onset_detected_events"].item() == 5
+    assert "false_alarm_days" in recomputed.columns
+    assert "event_detection_rate_ci_low" in recomputed.columns

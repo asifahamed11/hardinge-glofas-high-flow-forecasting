@@ -45,6 +45,7 @@ from hardinge_high_flow.reporting import (
     diagnostic_tables,
     event_definition_sensitivity,
     leave_one_year_out_sensitivity,
+    recompute_prediction_metrics,
     summarize_metrics,
 )
 from hardinge_high_flow.validation import rolling_origin_count_table
@@ -75,6 +76,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Skip grouped Random Forest permutation importance.",
     )
+    parser.add_argument(
+        "--skip-paired",
+        action="store_true",
+        help="Reuse existing paired_bootstrap.csv files when present.",
+    )
+    parser.add_argument(
+        "--skip-figures",
+        action="store_true",
+        help="Reuse existing rendered figures when present.",
+    )
     return parser.parse_args()
 
 
@@ -101,6 +112,9 @@ def _regenerate_namespace(
     prediction_path: Path,
     config: dict[str, Any],
     target_threshold: float,
+    *,
+    skip_paired: bool = False,
+    skip_figures: bool = False,
 ) -> list[Path]:
     prediction_root = PROJECT_ROOT / config["paths"]["predictions"]
     relative = prediction_path.parent.relative_to(prediction_root)
@@ -116,7 +130,11 @@ def _regenerate_namespace(
     predictions["issue_date"] = pd.to_datetime(predictions["issue_date"])
     if "target_threshold" not in predictions:
         predictions["target_threshold"] = target_threshold
-    metrics = canonicalize_metric_names(pd.read_csv(metrics_path))
+    metrics = recompute_prediction_metrics(
+        pd.read_csv(metrics_path),
+        predictions,
+        config,
+    )
     written = [metrics_path, table_directory / "metrics_summary.csv"]
     _write_table(metrics, metrics_path)
     _write_table(summarize_metrics(metrics), written[-1])
@@ -155,10 +173,11 @@ def _regenerate_namespace(
     written.extend(sensitivity_paths)
 
     paired_path = table_directory / "paired_bootstrap.csv"
-    paired = add_multiple_comparison_control(
-        _paired_comparisons(predictions, config)
-    )
-    _write_table(paired, paired_path)
+    if not (skip_paired and paired_path.is_file()):
+        paired = add_multiple_comparison_control(
+            _paired_comparisons(predictions, config)
+        )
+        _write_table(paired, paired_path)
     written.append(paired_path)
 
     learning_curve_path = table_directory / "learning_curves.csv"
@@ -172,6 +191,10 @@ def _regenerate_namespace(
     create_figures = not relative.parts or relative.parts[0] == "ablations"
     if not create_figures:
         return written
+    if skip_figures and figure_directory.is_dir():
+        existing_figures = sorted(p for p in figure_directory.iterdir() if p.is_file())
+        if existing_figures:
+            return [*written, *existing_figures]
     return [
         *written,
         *generate_publication_figures(
@@ -425,7 +448,15 @@ def main() -> None:
 
     generated = []
     for path in prediction_paths:
-        generated.extend(_regenerate_namespace(path, config, threshold))
+        generated.extend(
+            _regenerate_namespace(
+                path,
+                config,
+                threshold,
+                skip_paired=bool(args.skip_paired),
+                skip_figures=bool(args.skip_figures),
+            )
+        )
         LOGGER.info("Corrected namespace: %s", path.parent.relative_to(prediction_root))
     generated.extend(_regenerate_rolling_summary(config))
 
@@ -451,15 +482,20 @@ def main() -> None:
         }
         if saved_frames:
             repeats = max(int(frame["repeat"].max()) for frame in saved_frames.values())
-            configure_figure_style(config)
             generated.extend(path for path in saved_importance_paths if path.is_file())
-            generated.extend(
-                plot_permutation_importance(
-                    saved_frames,
-                    PROJECT_ROOT / config["paths"]["figures"],
-                    config,
+            figure_root = PROJECT_ROOT / config["paths"]["figures"]
+            existing_perm_figs = sorted(figure_root.glob("Fig6_grouped_permutation_importance.*"))
+            if args.skip_figures and existing_perm_figs:
+                generated.extend(existing_perm_figs)
+            else:
+                configure_figure_style(config)
+                generated.extend(
+                    plot_permutation_importance(
+                        saved_frames,
+                        figure_root,
+                        config,
+                    )
                 )
-            )
     metadata_path = _write_postprocessing_metadata(config, generated, repeats)
     LOGGER.info("Postprocessing metadata: %s", metadata_path)
 

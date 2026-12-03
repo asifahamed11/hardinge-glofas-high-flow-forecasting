@@ -61,13 +61,22 @@ def test_calibration_diagnostics_report_year_clustered_intervals() -> None:
 
 
 def test_event_metrics_count_contiguous_events() -> None:
-    dates = pd.date_range("2020-01-01", periods=10, freq="D")
-    labels = np.array([0, 1, 1, 0, 0, 1, 1, 1, 0, 0])
-    probabilities = np.array([0.1, 0.8, 0.9, 0.2, 0.1, 0.7, 0.8, 0.6, 0.2, 0.1])
-    metrics = event_metrics(labels, probabilities, 0.5, dates, 0)
+    dates = pd.date_range("2020-01-01", periods=11, freq="D")
+    issue_dates = dates - pd.Timedelta(days=1)
+    labels = np.array([0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0])
+    probabilities = np.array([0.1, 0.8, 0.9, 0.2, 0.1, 0.2, 0.8, 0.2, 0.1, 0.7, 0.7])
+    metrics = event_metrics(labels, probabilities, 0.5, dates, 0, issue_dates=issue_dates)
     assert metrics["actual_events"] == 2
     assert metrics["detected_events"] == 2
     assert metrics["event_detection_rate"] == 1.0
+    # Event 1 was warned pre-onset (issue 2020-01-01 < start 2020-01-02);
+    # Event 2 first matched on target 2020-01-07 (issue 2020-01-06 == start 2020-01-06).
+    assert metrics["pre_onset_detected_events"] == 1
+    assert metrics["pre_onset_event_detection_rate"] == 0.5
+    assert metrics["false_alarm_events"] == 1
+    assert metrics["false_alarm_days"] == 2.0
+    assert metrics["false_alarm_mean_duration_days"] == 2.0
+    assert metrics["pre_onset_median_warning_lead_days"] == 1.0
 
 
 def test_event_catalog_reports_peak_and_warning_lead() -> None:
@@ -89,12 +98,15 @@ def test_event_catalog_reports_peak_and_warning_lead() -> None:
     event = catalog.iloc[0]
     assert event["peak_date"] == pd.Timestamp("2020-07-03")
     assert bool(event["peak_detected"])
+    assert bool(event["warned_before_onset"])
     assert event["onset_delay_target_days"] == 1
     assert event["warning_lead_to_onset_days"] == 1
+    assert event["pre_onset_warning_lead_days"] == 1
 
 
 def test_year_block_bootstrap_returns_intervals() -> None:
     dates = pd.date_range("2018-01-01", "2021-12-31", freq="D")
+    issue_dates = dates - pd.Timedelta(days=1)
     labels = (dates.month == 8).astype(int)
     probabilities = np.where(labels == 1, 0.7, 0.1)
     intervals = block_bootstrap_intervals(
@@ -106,9 +118,15 @@ def test_year_block_bootstrap_returns_intervals() -> None:
         confidence_level=0.95,
         seed=42,
         reliability_bins=10,
+        issue_dates=issue_dates,
+        event_gap_days=0,
     )
     assert "f1_ci_low" in intervals
     assert intervals["f1_ci_low"] <= intervals["f1_ci_high"]
+    assert "event_detection_rate_ci_low" in intervals
+    assert "pre_onset_event_detection_rate_ci_low" in intervals
+    assert "event_false_alarm_ratio_ci_low" in intervals
+    assert "false_alarm_days_ci_low" in intervals
 
 
 def test_cost_loss_analysis_uses_probability_threshold() -> None:

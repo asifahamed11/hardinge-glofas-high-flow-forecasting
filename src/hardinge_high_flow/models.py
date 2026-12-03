@@ -235,30 +235,46 @@ def make_deep_model(
     )
 
 
-def make_classical_model(name: str, seed: int) -> Any:
+def make_classical_model(
+    name: str,
+    seed: int,
+    config: dict[str, Any] | None = None,
+) -> Any:
+    overrides = (
+        config.get("experiment", {}).get("classical_params", {}).get(name, {})
+        if config is not None
+        else {}
+    )
     if name == "logistic_regression":
-        return LogisticRegression(
-            class_weight="balanced",
-            max_iter=2_000,
-            random_state=seed,
-            solver="liblinear",
-        )
+        params: dict[str, Any] = {
+            "C": 1.0,
+            "class_weight": "balanced",
+            "max_iter": 2_000,
+            "random_state": seed,
+            "solver": "liblinear",
+        }
+        params.update(overrides)
+        return LogisticRegression(**params)
     if name == "random_forest":
-        return RandomForestClassifier(
-            n_estimators=500,
-            min_samples_leaf=3,
-            class_weight="balanced_subsample",
-            n_jobs=-1,
-            random_state=seed,
-        )
+        params = {
+            "n_estimators": 500,
+            "min_samples_leaf": 3,
+            "class_weight": "balanced_subsample",
+            "n_jobs": -1,
+            "random_state": seed,
+        }
+        params.update(overrides)
+        return RandomForestClassifier(**params)
     if name == "hist_gradient_boosting":
-        return HistGradientBoostingClassifier(
-            learning_rate=0.05,
-            max_iter=300,
-            max_leaf_nodes=31,
-            l2_regularization=1.0,
-            random_state=seed,
-        )
+        params = {
+            "learning_rate": 0.05,
+            "max_iter": 300,
+            "max_leaf_nodes": 31,
+            "l2_regularization": 1.0,
+            "random_state": seed,
+        }
+        params.update(overrides)
+        return HistGradientBoostingClassifier(**params)
     raise ValueError(f"Unsupported classical model: {name}")
 
 

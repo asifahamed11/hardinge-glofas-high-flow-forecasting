@@ -8,6 +8,7 @@ import torch
 
 from hardinge_high_flow.config import load_config
 from hardinge_high_flow.models import (
+    make_classical_model,
     make_deep_model,
     refit_deep_model,
     train_deep_model,
@@ -56,3 +57,16 @@ def test_neural_model_is_refit_on_the_complete_training_block() -> None:
     )
     assert state
     assert len(losses) == selection.best_epoch
+
+
+def test_make_classical_model_supports_config_overrides() -> None:
+    config = copy.deepcopy(load_config(PROJECT_ROOT / "configs" / "default.yaml"))
+    config["experiment"]["classical_params"] = {
+        "random_forest": {"n_estimators": 20, "min_samples_leaf": 5},
+        "logistic_regression": {"C": 0.1},
+    }
+    rf = make_classical_model("random_forest", 42, config)
+    lr = make_classical_model("logistic_regression", 42, config)
+    assert rf.n_estimators == 20
+    assert rf.min_samples_leaf == 5
+    assert lr.C == 0.1
